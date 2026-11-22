@@ -6,7 +6,7 @@
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Draft } from './copy.ts';
-import { Engine, type EngineDeps, type ResolveOutcome } from './engine.ts';
+import { Engine, type EngineDeps, type ResolveOutcome, capHit } from './engine.ts';
 import { joinPath, MANIFEST_NAME } from './layout.ts';
 import { fmtHm } from './schedule.ts';
 import type { SessionManifest } from './manifest.ts';
@@ -704,5 +704,47 @@ describe('监控时段与轮询节奏', () => {
     const after = engine.nextPollOf(taskId);
     expect(after?.reason).toBe('hot');
     expect((after?.at ?? 0) - nowMs).toBeLessThanOrEqual(5_500);
+  });
+});
+
+/**
+ * 单场上限（docs/09 §5）：同一段时间不能算两遍。
+ *
+ * 曾经的写法是 `sumSegmentDuration() + elapsedS`，而 `elapsedS` 从连接起点算、
+ * 本次连接封口过的段本来就在里面 —— 单连接连续录 3 小时，两项各 10800，
+ * 相加正好顶到默认 6 小时上限，会话被误判 capped 并重开新场。
+ */
+describe('M1 引擎：单场上限口径', () => {
+  const GB = 1024 ** 3;
+  const zero = { baseDurationS: 0, elapsedS: 0, dirBytes: 0, baseBytes: 0 };
+  const CAP_S = 21_600;
+  const CAP_BYTES = 20 * GB;
+
+  it('单连接连续录 3 小时不触发 6 小时上限（2026-11-21 真机复现值）', () => {
+    // 那场 max_session_s=21600、reconnects=0，实际 10804.5 秒就被判 capped。
+    expect(capHit({ ...zero, elapsedS: 10_804.5 }, CAP_S, CAP_BYTES)).toBeNull();
+  });
+
+  it('单连接录满 6 小时才判 duration', () => {
+    expect(capHit({ ...zero, elapsedS: CAP_S }, CAP_S, CAP_BYTES)).toBe('duration');
+    expect(capHit({ ...zero, elapsedS: CAP_S - 1 }, CAP_S, CAP_BYTES)).toBeNull();
+  });
+
+  it('重连后叠加的是连接前存量，不是本轮已封口的段', () => {
+    // 前两条连接 7200 秒 + 本条连接 14400 秒 = 21600，刚好到顶
+    expect(capHit({ ...zero, baseDurationS: 7200, elapsedS: 14_400 }, CAP_S, CAP_BYTES)).toBe('duration');
+    expect(capHit({ ...zero, baseDurationS: 7200, elapsedS: 14_399 }, CAP_S, CAP_BYTES)).toBeNull();
+  });
+
+  it('字节按目录全量算，不再叠加已登记段的 size_bytes', () => {
+    // 目录 900MB、库里也记着 900MB：旧公式相加得 1.8GB 会误判，实际只有 0.9GB
+    expect(
+      capHit({ ...zero, dirBytes: 900 * 1024 * 1024, baseBytes: 900 * 1024 * 1024 }, CAP_S, GB),
+    ).toBeNull();
+    expect(capHit({ ...zero, dirBytes: GB }, CAP_S, GB)).toBe('bytes');
+  });
+
+  it('时长先到就报时长，两条都超不重复判', () => {
+    expect(capHit({ ...zero, elapsedS: CAP_S, dirBytes: CAP_BYTES }, CAP_S, CAP_BYTES)).toBe('duration');
   });
 });

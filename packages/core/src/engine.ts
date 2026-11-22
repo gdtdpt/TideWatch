@@ -149,6 +149,35 @@ export interface EngineClock {
   sleep(ms: number): Promise<void>;
 }
 
+/** 单场上限判定的输入，全部是"这一场"的口径，不含跨场累计 */
+export interface CapUsage {
+  /** 本次连接开始前已封口的段总时长 */
+  baseDurationS: number;
+  /** 本次连接已录时长（从连接起点算，**含**本次连接封口过的段） */
+  elapsedS: number;
+  /** 产物目录里全部 ts 的字节数（本场独有目录，即本场全量） */
+  dirBytes: number;
+  /** 本次连接开始前已登记的段总字节 */
+  baseBytes: number;
+}
+
+/**
+ * 单场上限判定（docs/09 §5）。返回哪条天花板先到，没到返回 null。
+ *
+ * 时长只能叠加「连接开始前的存量」：`elapsedS` 从连接起点算起，本次连接封口过的段
+ * 已经在它里面，再叠一次 `sumSegmentDuration()` 等于把同一段时间算两遍 ——
+ * 默认 6 小时的上限会在**单连接连续录满 3 小时**时成立（2026-11-21 真机：
+ * `max_session_s=21600` 的场次在 10804 秒被判 capped，且 reconnects=0）。
+ *
+ * 字节同理：`dirBytes` 已经包含本场所有 ts（含已封口的段），不能再加 `size_bytes`。
+ * 取 `max` 是防目录被外部清理后低估 —— 已登记的段不该因为文件被移走而"不算数"。
+ */
+export function capHit(usage: CapUsage, capS: number, capBytes: number): 'duration' | 'bytes' | null {
+  if (usage.baseDurationS + usage.elapsedS >= capS) return 'duration';
+  if (Math.max(usage.baseBytes, usage.dirBytes) >= capBytes) return 'bytes';
+  return null;
+}
+
 export interface EngineDeps {
   store: Store;
   fs: EngineFs;
@@ -941,6 +970,10 @@ export class Engine {
     // 当前正在写的段号：连接开始时由 startPartNo 给出，段轮转后跟着变，
     // 用于把"正在录第 N 段"这条运行态维持成最新（见下面的低频 collect）。
     let currentPartNo = input.startPartNo;
+    // 连接起点的一道快照：上限判定的"存量"只能取这里，不能每轮重新 sum ——
+    // 本次连接封口的段已经计进 elapsedS（见 capHit 的注释）。
+    const baseDurationS = this.#d.store.sumSegmentDuration(input.sessionId);
+    const baseBytes = this.#d.store.sumSegmentBytes(input.sessionId);
 
     const exitPromise = input.handle.wait();
     let exited = false;
@@ -965,13 +998,12 @@ export class Engine {
       }
 
       const elapsedS = (monoNow - monoStart) / 1000;
-      if (!capped && (this.#d.store.sumSegmentDuration(input.sessionId) + elapsedS >= input.capS)) {
-        capped = true;
-        await input.handle.stop(this.#d.stopGraceMs);
-        break;
-      }
-      const totalBytes = this.#d.store.sumSegmentBytes(input.sessionId) + size;
-      if (!capped && totalBytes >= input.capBytes) {
+      const hit = capHit(
+        { baseDurationS, elapsedS, dirBytes: size, baseBytes },
+        input.capS,
+        input.capBytes,
+      );
+      if (!capped && hit !== null) {
         capped = true;
         await input.handle.stop(this.#d.stopGraceMs);
         break;
