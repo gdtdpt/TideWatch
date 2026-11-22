@@ -135,11 +135,21 @@ program
       if (closing.done) return;
       closing.done = true;
       console.log(`\n[tidewatch] 开始优雅收尾（${reason}）`);
+      // 硬超时兜底：收尾任一步卡住（ffmpeg 不退出、后处理在跑、还有别的长连接），
+      // 到点直接退。没有这道闸，`stop` 之后进程会一直占着端口，用户既等不到
+      // 提示也没法重启更新，只能自己去 kill。
+      const HARD_EXIT_MS = 20_000;
+      const hardExit = setTimeout(() => {
+        console.error(`[tidewatch] 收尾超过 ${String(HARD_EXIT_MS / 1000)}s，强制退出`);
+        process.exit(0);
+      }, HARD_EXIT_MS);
       try {
         // onClose → service.stop：等 runner → 超时硬杀 → 恢复扫描兜底
         await app.close();
+        clearTimeout(hardExit);
         process.exit(0);
       } catch (err) {
+        clearTimeout(hardExit);
         console.error('收尾失败，强制退出：', err);
         process.exit(1);
       }

@@ -277,7 +277,7 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
     });
   });
 
-  app.addHook('onClose', async () => {
+  const closeClients = (): void => {
     clearInterval(pump);
     clearInterval(heartbeat);
     for (const client of clients) {
@@ -288,7 +288,6 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
       }
     }
     clients.clear();
-    // SSE 是长连接：不主动 end，app.close() 会一直等它们
     for (const stream of streams) {
       try {
         stream.end();
@@ -297,6 +296,23 @@ export async function buildApp(opts: BuildOptions): Promise<FastifyInstance> {
       }
     }
     streams.clear();
+  };
+
+  /**
+   * 长连接必须先于 `server.close()` 断开。
+   *
+   * Fastify 关闭时会等所有连接结束，而 SSE（`reply.hijack()` 拿到的裸响应）和 WS
+   * 永远不会自己结束。这段逻辑原来写在 `onClose` 里 —— 但 `onClose` 是 server
+   * **关掉之后**才跑，于是 `close()` 一直在等这些连接，`stop` 之后进程不退、
+   * 端口被占着，只能手动 kill。改到 `preClose`（关闭前）才等得到。
+   */
+  app.addHook('preClose', async () => {
+    closeClients();
+  });
+
+  app.addHook('onClose', async () => {
+    // 兜底：preClose 之后挤进来的新连接
+    closeClients();
     await service.stop();
   });
 

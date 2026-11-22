@@ -7,13 +7,13 @@
 > 断流两层重连、cap 切点落段边界、重合并不毁产物、恢复扫描的孤儿判定，
 > 这些行为在文档里是"一句话"，在代码里是一堆时序细节，只能靠测试钉住。
 >
-> 状态：**2026-11-21，M1–M5 + 画质可见 + 跨会话合并 + 监控时段 + 事件保留 + 轮询倒计时 + 网络故障分流 + 画质建议全部自动化项已落地并通过（229 条）**。
+> 状态：**2026-11-21，M1–M5 + 画质可见 + 跨会话合并 + 监控时段 + 事件保留 + 轮询倒计时 + 网络故障分流 + 画质建议、单场上限口径修正与优雅关闭全部自动化项已落地并通过（235 条）**。
 > 真机项（需要真实平台/设备）列在 §7，未打勾的属于交付前必须补的一次性验收。
 
 运行方式：
 
 ```bash
-pnpm test                 # 全部（vitest，23 个文件 / 229 条）
+pnpm test                 # 全部（vitest，23 个文件 / 235 条）
 pnpm lint && pnpm typecheck
 cd plugins/streamget-plugin && PYTHONPATH=site-packages python3 -m unittest discover -s tests -v   # 53 条
 ```
@@ -36,6 +36,7 @@ cd plugins/streamget-plugin && PYTHONPATH=site-packages python3 -m unittest disc
 | — | `retryable=false` ≠ "这一场到此为止"（只有 auth/dep/unsupported 才结束） | `core/classify.test.ts` › retryable=false 不等于到此为止 |
 | — | 手动"停这一场"在监控开着时要落 `skip_current_live`（否则下一轮又开录） | `core/engine.test.ts` › 手动停止 → skip_current_live / snoozed |
 | — | 单场上限到点：优雅收尾 → 自动后处理 → 开新场 `origin=cap`，**不**清 `record_requested` | `core/engine.test.ts` › 体积到上限 → capped + 新场 cap |
+| — | **上限按本场实际时长判**：连接起点前的存量 + 本次连接已录时长，中途重连不重置、也不会把同一段时间算两遍（旧写法 `sumSegmentDuration()+elapsedS` 让 6 小时上限在单连接 3 小时就成立） | `core/engine.test.ts` › 单场上限口径（5 条：单连接 3 小时不触发 / 录满 6 小时才判 / 重连叠加存量 / 字节按目录全量 / 时长优先） |
 | — | 磁盘写满：停新分段、明确报"磁盘"，不继续重试 | `core/engine.test.ts` › 磁盘写满 → end_reason=disk（只拉一次 ffmpeg） |
 | — | **宿主退出必须走同一条收尾**，且 `reason=shutdown` 时跳过自动后处理 | `core/engine.test.ts` › 宿主退出（reason/manifest 双断言） |
 | — | 缺 ffmpeg 这类环境问题要报 `needs_dep`，不能表现为"重连 unknown" | `core/engine.test.ts` › 缺 ffmpeg → needs_dep（且不 spawn） |
@@ -141,7 +142,7 @@ cd plugins/streamget-plugin && PYTHONPATH=site-packages python3 -m unittest disc
 | — | 诊断包落 `exports/` 并返回路径（无壳形态没有保存对话框） | `server/api.test.ts` › 诊断包（曾因 SQL 双引号 500，已修） |
 | — | `/api/videos` 只放行录制目录内（防目录穿越） | `server/api.test.ts` › 403 |
 | — | **画质建议**：按时长加权算历史稳定档位（不看段数），并把「只出现在每场开头」的档位单独点名 —— 平台开播初期给高档才是前后不一致的根因 | `core/qualityAdvice.test.ts`（10 条）+ `server/api.test.ts` › 画质建议（404 / 空数据不编推荐值 / 稳定档位与 aligned / 空串等价未固定） |
-| — | 优雅退出只有一条管道：HTTP 控制端点与 SIGTERM/SIGINT 同路 | `packages/server/src/cli.ts` 单一 `shutdown()`（人工：`curl -X POST /api/shutdown` 后进程退出、端口释放） |
+| — | 优雅退出只有一条管道：HTTP 控制端点与 SIGTERM/SIGINT 同路，且**有界**：SSE/WS 在 `preClose` 主动断开，另有 20s 硬超时兜底 | `packages/server/src/cli.ts` 单一 `shutdown()`；`server/api.test.ts` › 优雅关闭（SSE 挂着时 `close()` 也要在 2s 内完成） |
 
 ## 5. M5 UI
 

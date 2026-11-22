@@ -764,3 +764,39 @@ describe('画质建议', () => {
     expect(res.body.advice.notes.some((n) => n.includes('房间此刻能给的最高档'))).toBe(true);
   });
 });
+
+/**
+ * 优雅关闭：`stop` 之后进程必须能自己退。
+ *
+ * SSE 是 `reply.hijack()` 拿到的裸响应，永远不会自己结束；如果关闭时不断开它，
+ * `app.close()` 会一直等 —— 表现就是 stop 之后端口被占着、进程赖着不走。
+ */
+describe('优雅关闭', () => {
+  it('SSE 还挂着时 close() 也要在 2 秒内完成，并主动断开这条流', async () => {
+    const c = await makeApp();
+    await c.app.listen({ port: 0, host: '127.0.0.1' });
+    const address = c.app.server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+
+    const ac = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${String(port)}/api/events/stream`, {
+      headers: { cookie: `${SESSION_COOKIE}=${c.sid}` },
+      signal: ac.signal,
+    });
+    expect(res.status).toBe(200);
+    const reader = res.body?.getReader();
+    expect(reader).toBeDefined();
+    // 读到首帧，确认流真的建立起来了
+    await reader?.read();
+
+    const t0 = Date.now();
+    await c.app.close();
+    const cost = Date.now() - t0;
+
+    expect(cost).toBeLessThan(2_000);
+    // 服务端主动 end，客户端这一侧能读到流结束
+    const tail = await reader?.read().catch(() => ({ done: true as const, value: undefined }));
+    expect(tail?.done).toBe(true);
+    ac.abort();
+  }, 10_000);
+});
