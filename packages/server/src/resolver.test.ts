@@ -38,6 +38,23 @@ rl.on('line', (line) => {
       reply({ ok: false, error: { code: 'AUTH_REQUIRED', message: '需要登录', retryable: false } });
       return;
     }
+    // 平台拒绝进房 / 主播已下播：这两个码必须**原样**穿过宿主，不能被降级成 INTERNAL
+    if (String(req.url).includes('restricted')) {
+      reply({
+        ok: false,
+        error: {
+          code: 'RESTRICTED',
+          message: '平台拒绝进房: 你不在主播设置的可见范围内，无法进入TA的直播间',
+          retryable: true,
+          retry_after_s: 1800,
+        },
+      });
+      return;
+    }
+    if (String(req.url).includes('offline')) {
+      reply({ ok: false, error: { code: 'NOT_LIVE', message: '直播已结束', retryable: true } });
+      return;
+    }
     reply({
       ok: true,
       is_live: true,
@@ -214,6 +231,31 @@ describe('插件发现与解析（真实子进程）', () => {
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.error).toMatchObject({ code: 'AUTH_REQUIRED', retryable: false });
+    rig.store.close();
+  });
+
+  /**
+   * 2026-11-25 真机：抖音房间下播后回 `prompts: 你不在主播设置的可见范围内…`，
+   * 插件已判成 RESTRICTED 并给了 `retry_after_s: 1800`，却被宿主的错误码白名单
+   * 改写成 INTERNAL —— 界面显示"任务出错"、退避按 error 档、半小时的等待也没生效。
+   */
+  it('插件报 RESTRICTED → 码与 retry_after_s 都原样上抛，不降级成 INTERNAL', async () => {
+    const rig = await makeRig();
+    const task = rig.store.addTask({ url: 'https://example.com/live/restricted', platform: 'fake' });
+    const outcome = await rig.resolver.resolve(task);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.error).toMatchObject({ code: 'RESTRICTED', retryable: true, retryAfterS: 1800 });
+    rig.store.close();
+  });
+
+  it('插件报 NOT_LIVE → 码原样上抛（引擎据此进 waiting，而不是记一条出错）', async () => {
+    const rig = await makeRig();
+    const task = rig.store.addTask({ url: 'https://example.com/live/offline', platform: 'fake' });
+    const outcome = await rig.resolver.resolve(task);
+    expect(outcome.ok).toBe(false);
+    if (outcome.ok) return;
+    expect(outcome.error).toMatchObject({ code: 'NOT_LIVE', message: '直播已结束' });
     rig.store.close();
   });
 

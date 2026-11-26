@@ -10,16 +10,31 @@ import type { CredentialStore } from '@tidewatch/host-adapter';
 import type { PluginErrorCode, PluginHost } from '@tidewatch/protocol';
 import type { PluginManager } from './plugins.ts';
 
-const ERROR_CODES: readonly PluginErrorCode[] = [
-  'AUTH_REQUIRED',
-  'DEPENDENCY_MISSING',
-  'RATE_LIMITED',
-  'PLATFORM_CHANGED',
-  'PLATFORM_UNSUPPORTED',
-  'UNSUPPORTED_URL',
-  'NETWORK',
-  'INTERNAL',
-];
+/**
+ * 插件错误码白名单 —— **必须穷举** `PluginErrorCode`。
+ *
+ * 用 `Record<PluginErrorCode, true>` 而不是数组，是为了让"协议加了码、这里忘了加"
+ * 在编译期就报错。2026-11-25 就是这个漏：`NOT_LIVE` / `RESTRICTED` 在协议里有、
+ * 引擎也分别映射成 `waiting` / `blocked`，唯独这张表没跟上，于是两个码都被
+ * `?? 'INTERNAL'` 吞掉 —— 主播下播显示"任务出错"，平台拒绝进房也显示"任务出错"
+ * （原始文案还带着 `平台拒绝进房:` 前缀，看起来像我们自己的 bug），
+ * 平台给的 `retry_after_s: 1800` 也没能生效。
+ */
+const ERROR_CODES: Record<PluginErrorCode, true> = {
+  AUTH_REQUIRED: true,
+  DEPENDENCY_MISSING: true,
+  RATE_LIMITED: true,
+  PLATFORM_CHANGED: true,
+  PLATFORM_UNSUPPORTED: true,
+  UNSUPPORTED_URL: true,
+  NOT_LIVE: true,
+  RESTRICTED: true,
+  NETWORK: true,
+  INTERNAL: true,
+};
+
+const isErrorCode = (v: unknown): v is PluginErrorCode =>
+  typeof v === 'string' && Object.hasOwn(ERROR_CODES, v);
 
 const asString = (v: unknown): string | null => (typeof v === 'string' && v.length > 0 ? v : null);
 const asBool = (v: unknown): boolean => v === true;
@@ -201,7 +216,7 @@ export class PluginResolver implements ResolverPort {
   }
 
   #toFailure(error: { code?: string; message?: string; retryable?: boolean; retry_after_s?: number } | undefined): ResolveFailure {
-    const code = ERROR_CODES.find((c) => c === error?.code) ?? 'INTERNAL';
+    const code: PluginErrorCode = isErrorCode(error?.code) ? error.code : 'INTERNAL';
     return {
       code,
       message: error?.message ?? '插件返回了未知错误',
