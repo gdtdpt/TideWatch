@@ -21,6 +21,8 @@ import {
   POLL_CAP_MS,
   POLL_COLD_MS,
   POLL_WARM_MIN_MS,
+  WINDOW_POLL_MAX_MS,
+  WINDOW_POLL_MIN_MS,
 } from './schedule.ts';
 
 const BASE = 30_000;
@@ -387,6 +389,61 @@ describe('轮询节奏', () => {
       baseMs: BASE,
     });
     expect(plan.reason).toBe('window_closed');
+  });
+
+  // 下面三条对应 2026-12-03 真机：20:00 开窗、主播 21:19 开播，中间一路退化到 4 分钟
+  // 一轮，开播前的片头直接丢掉。设了时段的窗内不该再退化。
+  describe('设了监控时段的窗内：30–60 秒随机、不退化', () => {
+    const win = [{ start: '19:00', end: '02:00' }];
+    const base = {
+      now: at(20, 10),
+      windows: win,
+      affinity: empty,
+      idleRounds: 0,
+      errorStreak: 0,
+      baseMs: BASE,
+    };
+
+    it('间隔是 30–60 秒的随机值（rand 钉住两端）', () => {
+      const low = planPoll({ ...base, rand: () => 0 });
+      const high = planPoll({ ...base, rand: () => 1 });
+      expect(low.reason).toBe('window_jitter');
+      expect(low.delayMs).toBe(WINDOW_POLL_MIN_MS);
+      expect(high.delayMs).toBe(WINDOW_POLL_MAX_MS);
+      expect(WINDOW_POLL_MIN_MS).toBe(30_000);
+      expect(WINDOW_POLL_MAX_MS).toBe(60_000);
+    });
+
+    it('连续未开播 100 轮也不放大：时段本身就是用户给的承诺', () => {
+      // 没设时段时这条会是 10 分钟（见上一组用例），设了时段就必须保持 30–60 秒
+      const plan = planPoll({ ...base, idleRounds: 100, rand: () => 1 });
+      expect(plan.reason).toBe('window_jitter');
+      expect(plan.delayMs).toBe(WINDOW_POLL_MAX_MS);
+    });
+
+    it('冷时段也不降到 180 秒：窗内不看历史冷热', () => {
+      // 该小时历史上没开过播（cold），但用户在时段里说了"我会播"，就不该按 3 分钟问
+      const a = [...empty];
+      a[3] = 1;
+      a[4] = 1;
+      a[5] = 1;
+      const plan = planPoll({ ...base, affinity: a, rand: () => 1 });
+      expect(plan.reason).toBe('window_jitter');
+      expect(plan.delayMs).toBeLessThanOrEqual(WINDOW_POLL_MAX_MS);
+    });
+
+    it('跨午夜时段同样适用', () => {
+      const plan = planPoll({ ...base, now: at(0, 30), rand: () => 0 });
+      expect(plan.reason).toBe('window_jitter');
+      expect(plan.delayMs).toBe(WINDOW_POLL_MIN_MS);
+    });
+
+    it('错误退避优先于随机：失败时仍按指数退避', () => {
+      // 风控期间每 45 秒撞一次门比固定周期更糟 —— 随机绝不能盖掉退避
+      const plan = planPoll({ ...base, errorStreak: 3, rand: () => 0 });
+      expect(plan.reason).toBe('error_backoff');
+      expect(plan.delayMs).toBe(BASE * 4);
+    });
   });
 });
 

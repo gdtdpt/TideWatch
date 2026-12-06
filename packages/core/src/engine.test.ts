@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Draft } from './copy.ts';
 import { Engine, type EngineDeps, type ResolveOutcome, capHit } from './engine.ts';
 import { joinPath, MANIFEST_NAME } from './layout.ts';
-import { fmtHm } from './schedule.ts';
+import { fmtHm, WINDOW_POLL_MAX_MS, WINDOW_POLL_MIN_MS } from './schedule.ts';
 import type { SessionManifest } from './manifest.ts';
 import {
   fingerprintOf,
@@ -646,37 +646,45 @@ describe('监控时段与轮询节奏', () => {
     expect(engine.nextPollOf(taskId)).toBeNull();
   });
 
-  // 窗外那一整段空档不该参与「久未开播」的放大：昨晚 02:00 关窗前攒到 60 轮，
-  // 今晚 19:00 开窗后第一轮就排到 10 分钟后 —— 而开播前那半小时最该密。
-  // 用可拨的时钟跑，否则要么真等 10 分钟，要么根本观察不到跨窗。
-  it('窗外那段不算进「久未开播」：回到窗前第一轮恢复基准间隔', async () => {
+  // 设了时段的窗内**不放大**：2026-12-03 真机，20:00 开窗后一路退化到 4 分钟一轮，
+  // 主播 21:19 开播，片头直接丢了 4 分钟。同时守住跨窗：一出时段再回来，不能继承
+  // 任何长间隔。用可拨的时钟跑，否则要么真等 10 分钟，要么根本观察不到跨窗。
+  it('设了时段：窗内怎么连问都不放大，跨窗回来也不继承', async () => {
     let nowMs = Date.now();
     // 固定住"当天零点"：用 nowMs 现算的话，测试跨过午夜就会把基准日推到第二天
     const dayStart = new Date(nowMs).setHours(0, 0, 0, 0);
     const at = (minutes: number): number => dayStart + minutes * 60_000;
     const m = new Date(nowMs).getHours() * 60 + new Date(nowMs).getMinutes();
-    // 时段 A 现在开着（10 分钟后关），B 在 20 分钟后 —— 中间那段是窗外
+    // 时段 A 现在开着（40 分钟后关），B 在 50 分钟后 —— 中间那段是窗外
     const clock = {
       now: () => new Date(nowMs),
       // 不推进虚拟时间：跑一轮要多久完全由测试用 `nextPoll` 的 deadline 决定
       sleep: () => new Promise<void>((r) => setTimeout(r, 1)),
     };
     const { h, engine, taskId } = setup({ clock });
-    h.store.putSettings({ pollIntervalS: 5 });
+    h.store.putSettings({ pollIntervalS: 30 });
     h.store.patchTask(taskId, {
       monitorWindows: [
-        { start: fmtHm(m), end: fmtHm((m + 10) % 1440) },
-        { start: fmtHm((m + 20) % 1440), end: fmtHm((m + 40) % 1440) },
+        { start: fmtHm(m), end: fmtHm((m + 40) % 1440) },
+        { start: fmtHm((m + 50) % 1440), end: fmtHm((m + 70) % 1440) },
       ],
     });
     h.resolver.queue = [offlineOutcome()];
 
+    /** 下一轮必须是 30–60 秒的随机档，而不是被放大的 idle_stretch */
+    const expectJitter = (): void => {
+      const plan = engine.nextPollOf(taskId);
+      expect(plan?.reason).toBe('window_jitter');
+      const reach = (plan?.at ?? 0) - nowMs;
+      expect(reach).toBeGreaterThanOrEqual(WINDOW_POLL_MIN_MS);
+      expect(reach).toBeLessThanOrEqual(WINDOW_POLL_MAX_MS + 50);
+    };
+
     engine.start();
     await waitFor(() => engine.nextPollOf(taskId) !== null, '排下一轮');
-    expect(engine.nextPollOf(taskId)?.reason).toBe('hot');
+    expectJitter();
 
-    // 窗内连问十几轮没开播 → 放大到 idle_stretch（这一步是既有行为，先确认成立，
-    // 否则下面的断言等于什么都没验证）
+    // 连问 15 轮（超过旧规则「每 10 轮翻倍」的阈值）：间隔必须还是 30–60 秒
     const stall = async (): Promise<void> => {
       // 刚解析完的那一瞬间还没排下一轮，先等它排上再拨表
       await waitFor(() => engine.nextPollOf(taskId) !== null, '排下一轮');
@@ -684,26 +692,20 @@ describe('监控时段与轮询节奏', () => {
       nowMs = (engine.nextPollOf(taskId)?.at ?? nowMs) + 100;
       await waitFor(() => h.resolver.calls > before, '下一轮解析', 10_000);
     };
-    for (let round = 0; round < 40 && engine.nextPollOf(taskId)?.reason !== 'idle_stretch'; round += 1) {
-      await stall();
-    }
-    const stretched = engine.nextPollOf(taskId);
-    expect(stretched?.reason).toBe('idle_stretch');
-    expect((stretched?.at ?? 0) - nowMs).toBeGreaterThan(5_000);
+    for (let round = 0; round < 15; round += 1) await stall();
+    await waitFor(() => engine.nextPollOf(taskId) !== null, '再排下一轮');
+    expectJitter();
 
-    // 拨到 A 关掉之后、B 开之前：这一跳会触发「窗外」分支，把放大计数作废
-    nowMs = at(m + 15);
+    // 拨到 A 关掉之后、B 开之前：这一跳进窗外暂停
+    nowMs = at(m + 45);
     await waitFor(() => h.store.getRuntime(taskId)?.state === 'paused', '进入窗外暂停');
 
-    // B 开窗：第一轮回到基准间隔，不再继承昨晚那 600 秒
-    nowMs = at(m + 20) + 1_000;
+    // B 开窗：第一轮仍是 30–60 秒，不继承任何长间隔
+    nowMs = at(m + 50) + 1_000;
     const before = h.resolver.calls;
     await waitFor(() => h.resolver.calls > before, '开窗后第一轮解析', 10_000);
     await waitFor(() => engine.nextPollOf(taskId) !== null, '开窗后排下一轮');
-
-    const after = engine.nextPollOf(taskId);
-    expect(after?.reason).toBe('hot');
-    expect((after?.at ?? 0) - nowMs).toBeLessThanOrEqual(5_500);
+    expectJitter();
   });
 });
 

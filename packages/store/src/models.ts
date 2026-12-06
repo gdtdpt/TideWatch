@@ -94,6 +94,13 @@ export type PollReason =
   | 'warm'
   | 'cold'
   | 'idle_stretch'
+  /**
+   * 设了监控时段时的窗内节奏：30–60 秒的随机值。
+   *
+   * 有时段 = 用户已经承诺"只在这几小时播"，请求量本来就被窗口框死了，不需要再靠
+   * 久未开播省流量；而固定周期是最容易被平台识别成机器人的特征，所以加抖动。
+   */
+  | 'window_jitter'
   | 'error_backoff'
   /** 连不上平台（本机断网等）：退避上限比 `error_backoff` 短得多，网一回来要立刻恢复 */
   | 'network_backoff';

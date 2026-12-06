@@ -11,7 +11,9 @@
  *    报过一次风控（2026-11-01 真机）。而主播一天只播两三小时，剩下二十小时
  *    问的全是"没开播" —— 把冷时段的间隔拉长，是降暴露最直接的手段。
  *
- * 判定优先级（从高到低）：窗外 > 连续失败 > 历史冷热 > 连续未开播拉长。
+ * 判定优先级（从高到低）：窗外 > 连续失败 > 有时段的窗内随机 > 历史冷热 > 连续未开播拉长。
+ * 「有时段」这一档会把冷热与拉长一起短路：用户已经用时段声明了档期，再按"这小时历史上
+ * 没开播"把他降到 180s / 10 分钟，逻辑上讲不通（见 `WINDOW_POLL_MIN_MS` 的注释）。
  * 全部用**墙钟**：时段是钟表概念，"现在几点"只能看时钟。
  */
 import type { MonitorWindow, PollPlan, PollReason } from '@tidewatch/store';
@@ -33,6 +35,19 @@ export const POLL_CAP_MS = 600_000;
 export const NETWORK_BACKOFF_CAP_MS = 120_000;
 /** 连续未开播多少轮翻一倍间隔 */
 export const IDLE_STRETCH_ROUNDS = 10;
+/**
+ * 设了监控时段时，窗内问一次的间隔下界/上界（**含随机**）。
+ *
+ * 为什么有时段就不退化、而且加抖动：
+ *
+ * - 时段本身就是用户的承诺（"我只在这几小时播"），请求总量已经被窗口框死，
+ *   不需要再靠"久未开播"省流量；反倒是这几小时最该密。
+ * - 固定 30s 是最容易被识别成机器人的指纹。2026-12-03 真机：20:00 开窗后一路
+ *   退化，21:15 那轮说"未开播"，排了 4 分钟，21:19 才醒 —— 主播开播的前 4 分钟
+ *   直接丢了。抖动到 30–60s 后，最坏发现延迟从 10 分钟压到 1 分钟。
+ */
+export const WINDOW_POLL_MIN_MS = 30_000;
+export const WINDOW_POLL_MAX_MS = 60_000;
 /** 历史样本少于这个数时不做冷热判断（新任务照常 30s，别一上来就 3 分钟） */
 export const AFFINITY_MIN_SAMPLES = 3;
 /** 没权限看（主播设了可见范围）：半小时后再试，别一直撞门 */
@@ -188,6 +203,13 @@ export interface PollInput {
    * （发不出去），但网一回来必须尽快发现，所以退避上限压到 2 分钟。
    */
   errorKind?: 'network' | 'other';
+  /**
+   * 随机源，返回 [0, 1)。默认 `Math.random`。
+   *
+   * 注入是为了让 `planPoll` 保持**纯函数**：`window_jitter` 的间隔是随机的，
+   * 测试必须能钉住边界（0 → 30s，1 → 60s），否则这批断言会自己飘。
+   */
+  rand?: () => number;
 }
 
 export function planPoll(input: PollInput): PollPlan {
@@ -214,6 +236,15 @@ export function planPoll(input: PollInput): PollPlan {
     const exp = Math.min(input.errorStreak - 1, 6);
     delay = Math.min(base * 2 ** exp, network ? NETWORK_BACKOFF_CAP_MS : POLL_CAP_MS);
     reason = network ? 'network_backoff' : 'error_backoff';
+  } else if (input.windows.length > 0) {
+    // 有时段 → 不退化、不看冷热。区间是 [min(base, 30s), max(base, 60s)]：
+    // 用户设得比 30s 更快就跟得更快，设得比 60s 更慢则上界跟随 —— 任何情况下
+    // 都不会比他设的基准更慢，漏录的代价远大于多问几次。
+    const r = Math.min(1, Math.max(0, (input.rand ?? Math.random)()));
+    const lo = Math.min(base, WINDOW_POLL_MIN_MS);
+    const hi = Math.max(base, WINDOW_POLL_MAX_MS);
+    delay = lo + Math.round((hi - lo) * r);
+    reason = 'window_jitter';
   } else {
     const level = affinityLevel(input.affinity, input.now.getHours());
     if (level === 'hot') {
@@ -261,6 +292,8 @@ export function describeReason(reason: PollReason, delayMs: number): string {
       return `该时段偶尔开播，${String(s)} 秒后再看`;
     case 'idle_stretch':
       return `久未开播，放慢到 ${String(s)} 秒一次`;
+    case 'window_jitter':
+      return `监控时段内，${String(s)} 秒后再看`;
     case 'hot':
     default:
       return `该时段常开播，${String(s)} 秒后再看`;

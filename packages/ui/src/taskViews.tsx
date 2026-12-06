@@ -43,6 +43,7 @@ const NEXT_POLL_HINT: Record<string, string> = {
   warm: '该时段偶尔开播',
   cold: '该时段平时不开播',
   idle_stretch: '久未开播，已放慢',
+  window_jitter: '监控时段内，按随机间隔检查',
   error_backoff: '上次解析失败，退避中',
   network_backoff: '网络不通，等它自己恢复',
 };
